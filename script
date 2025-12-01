@@ -1,0 +1,259 @@
+/**
+ * ============================================================================
+ * GOOGLE ADS N-GRAM ANALYSIS SCRIPT (GAQL SUPPORTED)
+ * ============================================================================
+ * * This script downloads search queries from your account, breaks them down into
+ * "N-grams" (1-word, 2-word, or 3-word phrases), and aggregates performance 
+ * data for each pattern.
+ * * INSTRUCTIONS:
+ * 1. Create a new Google Sheet.
+ * 2. Paste the URL of that sheet into the SPREADSHEET_URL variable below.
+ * 3. Run the script.
+ */
+
+// --- CONFIGURATION SECTION --------------------------------------------------
+const CONFIG = {
+  // REQUIRED: The URL of the Google Sheet where results will be written
+  SPREADSHEET_URL: 'https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID_HERE/edit',
+  
+  // The name of the tab to write to (will be created/cleared automatically)
+  SHEET_NAME: 'N-Gram Analysis',
+  
+  // Date range for the data. Options: LAST_30_DAYS, LAST_MONTH, LAST_14_DAYS, THIS_MONTH, etc.
+  DATE_RANGE: 'LAST_30_DAYS',
+  
+  // Minimum and Maximum number of words in a phrase to analyze
+  // e.g., MIN=1 and MAX=1 will only analyze single words.
+  // e.g., MIN=1 and MAX=3 will analyze 1-word, 2-word, and 3-word phrases.
+  MIN_NGRAM: 1,
+  MAX_NGRAM: 3,
+  
+  // Filters to include/exclude specific campaigns (case-insensitive).
+  // Leave empty ("") to include all.
+  CAMPAIGN_NAME_CONTAINS: "",       // e.g., "Brand" or "Search"
+  CAMPAIGN_NAME_DOES_NOT_CONTAIN: "", // e.g., "Display" or "PMax"
+  
+  // Currency symbol for formatting in the output
+  CURRENCY_SYMBOL: '$',
+  
+  // Safety limit to prevent timeouts on massive accounts (Max rows to process)
+  QUERY_LIMIT: 50000
+};
+// ----------------------------------------------------------------------------
+
+function main() {
+  Logger.log('Starting N-Gram Analysis...');
+  
+  // 1. Validate Spreadsheet
+  if (!CONFIG.SPREADSHEET_URL || CONFIG.SPREADSHEET_URL.indexOf('docs.google.com') === -1) {
+    Logger.log('ERROR: Please set a valid SPREADSHEET_URL in the configuration section.');
+    return;
+  }
+
+  // 2. Fetch Search Terms
+  Logger.log('Fetching search terms from Google Ads...');
+  var searchTerms = fetchSearchTerms();
+  Logger.log('Fetched ' + searchTerms.length + ' search terms. Processing N-grams...');
+
+  // 3. Process N-Grams
+  var nGramData = processNGrams(searchTerms);
+  
+  // 4. Output to Sheet
+  Logger.log('Writing ' + Object.keys(nGramData).length + ' unique N-grams to spreadsheet...');
+  writeToSpreadsheet(nGramData);
+  
+  Logger.log('Done! Check your spreadsheet.');
+}
+
+/**
+ * Fetches search query performance data using GAQL.
+ */
+function fetchSearchTerms() {
+  var rows = [];
+  
+  // Construct the query
+  var query = 
+    "SELECT " +
+      "search_term_view.search_term, " +
+      "metrics.clicks, " +
+      "metrics.impressions, " +
+      "metrics.cost_micros, " +
+      "metrics.conversions, " +
+      "metrics.conversions_value " +
+    "FROM " +
+      "search_term_view " +
+    "WHERE " +
+      "segments.date DURING " + CONFIG.DATE_RANGE + " " +
+      "AND metrics.impressions > 0 ";
+
+  // Add filters
+  if (CONFIG.CAMPAIGN_NAME_CONTAINS !== "") {
+    query += "AND campaign.name LIKE '%" + CONFIG.CAMPAIGN_NAME_CONTAINS + "%' ";
+  }
+  if (CONFIG.CAMPAIGN_NAME_DOES_NOT_CONTAIN !== "") {
+    query += "AND campaign.name NOT LIKE '%" + CONFIG.CAMPAIGN_NAME_DOES_NOT_CONTAIN + "%' ";
+  }
+
+  query += "LIMIT " + CONFIG.QUERY_LIMIT;
+
+  var report = AdsApp.search(query);
+  var iter = report.hasNext() ? report : null;
+  
+  if (!iter) return [];
+
+  while (iter.hasNext()) {
+    var row = iter.next();
+    rows.push({
+      term: row.searchTermView.searchTerm,
+      clicks: parseInt(row.metrics.clicks),
+      impressions: parseInt(row.metrics.impressions),
+      cost: parseInt(row.metrics.costMicros) / 1000000, // Convert micros to standard
+      conversions: parseFloat(row.metrics.conversions),
+      value: parseFloat(row.metrics.conversionsValue)
+    });
+  }
+  return rows;
+}
+
+/**
+ * Breaks down search terms into N-grams and aggregates metrics.
+ */
+function processNGrams(rows) {
+  var stats = {}; // Object to hold aggregated data: stats[ngram] = {metrics}
+
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    var words = cleanAndSplit(row.term);
+    
+    // Generate N-grams for this single search term
+    var uniqueGramsInQuery = []; // Track uniqueness to avoid double counting if a word appears twice in one query
+
+    for (var n = CONFIG.MIN_NGRAM; n <= CONFIG.MAX_NGRAM; n++) {
+      if (n > words.length) continue;
+
+      for (var k = 0; k <= words.length - n; k++) {
+        var gram = words.slice(k, k + n).join(" ");
+        
+        // We only want to count the metrics ONCE per query for a specific gram
+        // e.g. "echo echo" -> the gram "echo" should only get the clicks once.
+        if (uniqueGramsInQuery.indexOf(gram) === -1) {
+          uniqueGramsInQuery.push(gram);
+          
+          if (!stats[gram]) {
+            stats[gram] = { 
+              wordCount: n, 
+              impressions: 0, 
+              clicks: 0, 
+              cost: 0, 
+              conversions: 0, 
+              value: 0,
+              occurrences: 0 
+            };
+          }
+          
+          stats[gram].impressions += row.impressions;
+          stats[gram].clicks += row.clicks;
+          stats[gram].cost += row.cost;
+          stats[gram].conversions += row.conversions;
+          stats[gram].value += row.value;
+          stats[gram].occurrences++;
+        }
+      }
+    }
+  }
+  return stats;
+}
+
+/**
+ * Helper to clean text and split into words.
+ */
+function cleanAndSplit(text) {
+  // Lowercase, remove special chars, split by extra whitespace
+  return text.toLowerCase()
+    .replace(/[^a-z0-9\s]/g, '') // Keep only alphanumeric and spaces
+    .replace(/\s+/g, ' ')        // Collapse multiple spaces
+    .trim()
+    .split(' ');
+}
+
+/**
+ * Writes the aggregated data to the Google Sheet.
+ */
+function writeToSpreadsheet(data) {
+  var ss = SpreadsheetApp.openByUrl(CONFIG.SPREADSHEET_URL);
+  var sheet = ss.getSheetByName(CONFIG.SHEET_NAME);
+  
+  // Create sheet if it doesn't exist, or clear it if it does
+  if (!sheet) {
+    sheet = ss.insertSheet(CONFIG.SHEET_NAME);
+  } else {
+    sheet.clear();
+  }
+
+  // Headers
+  var headers = [
+    "N-Gram", 
+    "Word Count", 
+    "Campaign Occurrences", 
+    "Impressions", 
+    "Clicks", 
+    "Cost", 
+    "Conversions", 
+    "Conv. Value", 
+    "CTR", 
+    "CPC", 
+    "CPA", 
+    "ROAS"
+  ];
+  sheet.appendRow(headers);
+
+  // Convert object to array for writing
+  var outputRows = [];
+  for (var gram in data) {
+    var s = data[gram];
+    
+    // Calculate Computed Metrics
+    var ctr = s.impressions > 0 ? s.clicks / s.impressions : 0;
+    var cpc = s.clicks > 0 ? s.cost / s.clicks : 0;
+    var cpa = s.conversions > 0 ? s.cost / s.conversions : 0;
+    var roas = s.cost > 0 ? s.value / s.cost : 0;
+
+    outputRows.push([
+      gram,
+      s.wordCount,
+      s.occurrences,
+      s.impressions,
+      s.clicks,
+      s.cost,
+      s.conversions,
+      s.value,
+      ctr,
+      cpc,
+      cpa,
+      roas
+    ]);
+  }
+
+  // Batch write to sheet (much faster than appending one by one)
+  if (outputRows.length > 0) {
+    // Sort by Cost (Desc) by default to show highest spenders first
+    outputRows.sort(function(a, b) { return b[5] - a[5]; });
+    
+    // Write in chunks of 2000 to be safe
+    var rowStart = 2;
+    var chunkSize = 2000;
+    
+    for (var i = 0; i < outputRows.length; i += chunkSize) {
+      var chunk = outputRows.slice(i, i + chunkSize);
+      sheet.getRange(rowStart, 1, chunk.length, chunk[0].length).setValues(chunk);
+      rowStart += chunk.length;
+    }
+  }
+
+  // Formatting
+  sheet.getRange("A1:L1").setFontWeight("bold");
+  sheet.getRange("F:H").setNumberFormat(CONFIG.CURRENCY_SYMBOL + "#,##0.00"); // Cost, Conv, Value
+  sheet.getRange("J:K").setNumberFormat(CONFIG.CURRENCY_SYMBOL + "#,##0.00"); // CPC, CPA
+  sheet.getRange("I:I").setNumberFormat("0.00%"); // CTR
+  sheet.getRange("L:L").setNumberFormat("0.00");  // ROAS
+}
